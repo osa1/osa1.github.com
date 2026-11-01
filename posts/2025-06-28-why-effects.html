@@ -37,7 +37,7 @@
 <h3 id="whats-in-an-effect-system">What’s in an effect system?</h3>
 <p>At a high-level, an effect system has two components: (1) a type system, and (2) runtime features.</p>
 <p>These two components are somewhat orthogonal: you can have one without the other, depending on what you want to make possible.</p>
-<p>In the systems available today, (1) typically involves adding a type component to function types, for the effects a function can invoke.<a href="#fn1" class="footnote-ref" id="fnref1" role="doc-noteref"><sup>1</sup></a></p>
+<p>In the systems available today, (1) typically involves adding a type component to function types, for the effects a function can invoke.<span class="fn"><a href="#fn1" class="footnote-ref" id="fnref1" role="doc-noteref"><sup>1</sup></a><span class="fn-popup" aria-hidden="true"><span class="fn-p">This is a somewhat rough estimate on what these effect types in function types indicate. In practice it’s more complicated than “effects the function invokes”: if you read it as that you fail to explain some of the type errors, or why some code of the code type checks. More on this (hopefully) in a future post.</span></span></span></p>
 <p>For example, in <a href="https://koka-lang.github.io/">Koka</a>, if you define stdin/stdout operations in an effect named <code>console</code>, and have a function that uses the <code>console</code> effects, the function’s type signature looks like this:</p>
 <pre><code>fun sayHi() -&gt; console ()
   print(&quot;hi&quot;)</code></pre>
@@ -56,7 +56,7 @@
 
 effect console
   ctl println(s: string): ()</code></pre>
-<p>Using these effects, the code that reads the files and searches for the string is not different from how it would look like in any other “functional”<a href="#fn2" class="footnote-ref" id="fnref2" role="doc-noteref"><sup>2</sup></a> language:</p>
+<p>Using these effects, the code that reads the files and searches for the string is not different from how it would look like in any other “functional”<span class="fn"><a href="#fn2" class="footnote-ref" id="fnref2" role="doc-noteref"><sup>2</sup></a><span class="fn-popup" aria-hidden="true"><span class="fn-p">“Functional” in quotes because I don’t think that word means much these days. Maybe more on this later.</span></span></span> language:</p>
 <pre><code>fun search(pattern: string, files: list&lt;string&gt;): &lt;fs, console&gt;()
   val pattern-size = pattern.count()
   files.foreach fn(file)

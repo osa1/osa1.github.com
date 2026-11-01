@@ -30,7 +30,7 @@
 </ol>
 <p>(1) is the main use case for this library. (2) is because you want to test this library and you want to be able to use Rust’s <code>std</code> and other Rust libraries for testing.</p>
 <p>The Rust crate type for (1) is <code>staticlib</code>. For (2) you need <code>rlib</code>. (<a href="https://doc.rust-lang.org/reference/linkage.html">documentation on crate types</a>)</p>
-<p>Here’s the problem. To be able to generate <code>staticlib</code> you need to implement a <a href="https://doc.rust-lang.org/nomicon/panic-handler.html">panic handler</a> as otherwise the code won’t know how to panic<a href="#fn1" class="footnote-ref" id="fnref1" role="doc-noteref"><sup>1</sup></a>. However, if you define a panic handler, you won’t be able to use your crate in other crates anymore as your panic handler will clash with the <code>std</code> panic handler.</p>
+<p>Here’s the problem. To be able to generate <code>staticlib</code> you need to implement a <a href="https://doc.rust-lang.org/nomicon/panic-handler.html">panic handler</a> as otherwise the code won’t know how to panic<span class="fn"><a href="#fn1" class="footnote-ref" id="fnref1" role="doc-noteref"><sup>1</sup></a><span class="fn-popup" aria-hidden="true"><span class="fn-p">You need a <code>panic_handler</code> even if you never panic in your crate (assuming that’s possible). For example, you can’t compile <code>fn main() {}</code> with <code>no_std</code>, <code>panic=abort</code>, and without a <code>panic_handler</code>: the compiler complains about the missing panic handler.</span></span></span>. However, if you define a panic handler, you won’t be able to use your crate in other crates anymore as your panic handler will clash with the <code>std</code> panic handler.</p>
 <p>4 files needed to demonstrate this:</p>
 <pre><code>-- Cargo.toml for the library
 [package]
@@ -127,7 +127,7 @@ panic = &quot;abort&quot;</code></pre>
 <p>Now in the importing crate I use this <code>Cargo.toml</code> instead of the top-level one:</p>
 <pre><code>[dependencies]
 nostd_lib = { path = &quot;../nostd_lib/rlib&quot; }</code></pre>
-<p>And it works fine. The downside is I have two <code>Cargo.toml</code> files now, but in my case that’s not a big deal, as my <code>Cargo.toml</code> is quite small and have no dependencies other than <code>libc</code><a href="#fn2" class="footnote-ref" id="fnref2" role="doc-noteref"><sup>2</sup></a>.</p>
+<p>And it works fine. The downside is I have two <code>Cargo.toml</code> files now, but in my case that’s not a big deal, as my <code>Cargo.toml</code> is quite small and have no dependencies other than <code>libc</code><span class="fn"><a href="#fn2" class="footnote-ref" id="fnref2" role="doc-noteref"><sup>2</sup></a><span class="fn-popup" aria-hidden="true"><span class="fn-p">If you’re working on a <code>no_std</code> crate I think you won’t be able to find a lot of libraries that you can use anyway.</span></span></span>.</p>
 <p>I hope this is helpful. If you know any better way to do conditional compilation based on crate types, or to solve the problem of generating usable <code>staticlib</code> and <code>rlib</code>s from a single <code>no_std</code> crate, let me know!</p>
 <section class="footnotes" role="doc-endnotes">
 <hr />
