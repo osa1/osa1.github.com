@@ -371,7 +371,7 @@ $implTrait1(@Foo)   # generates `impl Trait1[Foo]: ...`</code></pre>
 <p>There are a few ways to change the macro expansion schedules in the example above:</p>
 <ul>
 <li><p>We can pass a reference to <code>Trait1</code> to check <code>Trait1</code> before the macro expansion: <code>$implTrait1(@Foo, @Trait1)</code></p></li>
-<li><p>We can generate <code>impl</code> methods instead of the whole <code>impl</code>. So instead of<code>$implTrait1(@Foo)</code> which generates an <code>impl</code>, we do</p>
+<li><p>We can generate <code>impl</code> methods instead of the whole <code>impl</code>. So instead of <code>$implTrait1(@Foo)</code> which generates an <code>impl</code>, we do</p>
 <pre><code>impl Trait1[Foo]:
     method(self: Foo):
         $genTrait1Method(@Foo)</code></pre></li>
