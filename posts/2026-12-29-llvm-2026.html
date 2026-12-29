@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <title>osa1 - My contributions to LLVM in 2026</title>
+        <link rel="icon" href="data:,">
+        <link rel="stylesheet" type="text/css" href="../css/default.css" />
+        <link rel="stylesheet" type="text/css" href="../css/syntax.css" />
+
+        <link rel="alternate" type="application/rss+xml" title="osa1.net blog" href="../rss.xml" />
+    </head>
+    <body>
+        <div id="column">
+            <div id="header-inner">
+    <span id="blog-title"><a href="../">osa1</a></span>
+    <span class="menu-item"><a href="https://github.com/osa1">github</a></span>
+    <span class="menu-item"><a href="../about.html">about</a></span>
+    <span class="menu-item"><a href="../rss.xml">atom</a></span>
+</div>
+
+            <div class="inner">
+                <h1 id="post-title">My contributions to LLVM in 2026</h1>
+
+<p><strong>December 29, 2026</strong> - Tagged as: <a title="All pages tagged 'en'." href="../tags/en.html">en</a>, <a title="All pages tagged 'llvm'." href="../tags/llvm.html">llvm</a>.</p>
+
+<p>In May 2026 I started working on LLVM. LLVM is insanely large, and once you start understanding the parts you’re interested in, the work basically never ends. There’s always something to fix, improve, tweak (e.g. heuristics), document, test. The ground moves constantly with changing/new hardware and front-ends, so even if you come up with a perfect design and implementation for some pass (which is already impossible), you have to maintain it and update it.</p>
+<p>The work can be stressful/frustrating sometimes for many reasons, but it’s also extremely motivating. This is the project with the largest impact that I’ve worked on so far. Companies compile entire stacks (all the way from firmware to the end-user SDKs and to the software you install from an app store) with LLVM, and then there’s Rust, clang, and many other language implementations that rely on LLVM, and everyone using those languages. At this scale, any small improvement you make has the potential to improve something real, somewhere.</p>
+<p>Motivated to make a difference, this year I’ve merged 81 PRs, and there are a few more that were done this year and are currently in the final stages. In this post I’ll go over all of the merged ones, and a few unmerged ones. Since there are so many I’ll categorize them based on what they do at a high-level.</p>
+<p>I’ll keep the descriptions brief, but leave links to the original PRs with more details for those who are interested.</p>
+<h2 id="new-optimizations">New optimizations</h2>
+<ul>
+<li><p><strong>An optimization to lookup table uses (<a href="https://github.com/llvm/llvm-project/pull/229035">#229035</a>):</strong> This is not merged yet, but I want to highlight this as I think it’s one of the most impactful changes. Just to demo, this basically transforms C code like the following where we map HTTP response codes to colors:</p>
+<pre><code>static const int codes[] = {200, 404, 500};
+
+int color(unsigned i) {
+  switch (codes[i]) {
+  case 200: return 0x00FF00;
+  case 404: return 0xFFA500;
+  case 500: return 0xFF0000;
+  default:  unreachable();
+  }
+}</code></pre>
+<p>to:</p>
+<pre><code>static const int colors[] = {0x00FF00, 0xFFA500, 0xFF0000};
+
+int color(unsigned i) {
+  return colors[i];
+}</code></pre>
+<p>In other words: we have a load from a static and constant table where we map the values read from the table to other values in a <code>switch</code>, and we turn that into a single load from a new table where the new table has the updated values.</p>
+<p>We very deliberately do this fold before inlining: the IRs get much smaller after this fold, which enables inlining. In ~90k TUs that I’ve analyzed based on the statistics changes I haven’t found any cases where this fold fires and the result is worse than before.<span class="fn"><a href="#fn1" class="footnote-ref" id="fnref1" role="doc-noteref"><sup>1</sup></a><span class="fn-popup" aria-hidden="true"><span class="fn-p">The method here briefly is: process ~90k open source and internal TUs with a compiler built with this patch and identify TUs where the fold fires. Then it’s on a case-by-case basis depending on what else is going on in these TUs after the new fold. For this particular PR in most cases the fold obviously improves TUs. In a small number of cases the optimization is already done by a combination of existing folds, so the result is roughly the same but things happen in different stages, which can affect things. Those are reviewed and evaluated manually. In general, if a fold enables more follow-up folds we consider that a good thing, because we assume that the heuristics of those enabled folds are right and they only fire when it makes sense.</span></span></span></p>
+<p>An earlier version of this optimization did some analysis on the <code>load</code> instruction that loads from the original lookup table. It wasn’t quite right though, and as I learned more about the code base I discovered another fold that analyzes <code>load</code> instructions in a similar way. This created a long-ish list of PRs where I make the existing analysis reusable and generalize it to handle more and more cases. The PRs <a href="https://github.com/llvm/llvm-project/pull/242818">#242818</a>, <a href="https://github.com/llvm/llvm-project/pull/242819">#242819</a>, <a href="https://github.com/llvm/llvm-project/pull/242822">#242822</a> made the existing analysis reusable in a new class named <code>ConstGlobalLoad</code>, and this fold is currently using this reusable version and it’s now correct.</p>
+<p>However the existing version was not as general as I wanted for this new fold, so the PRs <a href="https://github.com/llvm/llvm-project/pull/254055">#254055</a> and <a href="https://github.com/llvm/llvm-project/pull/254936">#254936</a> are generalizing it. Once these are merged, this fold will also fire in more cases.</p>
+<p>This recently got an approval but there’s one more change I want to make in this PR before merging. Currently when we optimize the lookups we sometimes leave the original <code>load</code> instruction behind, when it has more users than just the <code>switch</code>. In these cases we still simplify the control flow (the fold always simplifies the control flow), but it adds an extra <code>load</code>. This is not needed for the code that I want to optimize, and it makes the profitability question a bit more complicated (i.e. when is it beneficial to simplify the control flow at the cost of more memory loads?). So I’m considering only doing this optimization when the original <code>load</code> instruction disappears.</p>
+<p>Some of the interesting places where this optimization works in open source code:</p>
+<ul>
+<li><a href="https://github.com/torvalds/linux/blob/ec4bfec84a86f7dc056c3d44d7bf27e394e2c2d7/kernel/signal.c#L1166-L1188">In the Linux kernel</a></li>
+<li><a href="https://github.com/BurntSushi/jiff/blob/fff640d47f72ca6d3a122678315bbd76488306fe/crates/jiff/src/error/unit.rs#L148-L165">In <code>jiff</code></a> (the Rust datetime library)</li>
+</ul>
+<p>In both examples the <code>load</code> is not immediately visible in the source code or even in the IR, these functions need to be inlined first (sometimes through multiple layers).</p></li>
+<li><p><strong>Scalar replacement for two-slot allocations (<a href="https://github.com/llvm/llvm-project/pull/235865">#235865</a>):</strong> This is also not merged yet, but I also want to highlight this as one of the more impactful ones.</p>
+<p>This allows scalar replacement of stack allocations that are used as two slots. Here’s an example stack allocation that’s eliminated with this PR, <a href="https://github.com/FFmpeg/FFmpeg/blob/d32b387f2b0a484599d4587d651891f0c63c4238/libavcodec/escape124.c#L101">in ffmpeg</a>:</p>
+<pre><code>for (i = 0; i &lt; size; i++) {
+    unsigned mask_bits = get_bits(gb, 4);
+    unsigned color[2];
+    color[0] = get_bits(gb, 15);
+    color[1] = get_bits(gb, 15);
+
+    for (j = 0; j &lt; 4; j++)
+        cb.blocks[i].pixels[j] = color[(mask_bits&gt;&gt;j) &amp; 1];
+}</code></pre>
+<p>Here <code>color</code> is a two-slot allocation: the way it’s used (as an <code>unsigned</code> array), we only have two values that can index it: 0 or 1. So we promote it as two SSA variables representing <code>color[0]</code> and <code>color[1]</code>. When updating, we branch and update the right one based on the dynamic index value. When reading, we either read both and select, or branch and read the right one.<span class="fn"><a href="#fn2" class="footnote-ref" id="fnref2" role="doc-noteref"><sup>2</sup></a><span class="fn-popup" aria-hidden="true"><span class="fn-p">Based on the existing logic in the scalar replacement pass.</span></span></span></p>
+<p>In the loop above, this fold then allows straight-line vectorization of the loop (after unrolling).</p>
+<details>
+<p><summary>The diff of the ffmpeg TU with the loop above</summary></p>
+<pre><code>--- baseline/ffmpeg/original/escape124.bc
++++ patch/ffmpeg/original/escape124.bc
+@@ -43,7 +43,6 @@
+ ; Function Attrs: nounwind uwtable
+ define internal range(i32 -2147483648, 1) i32 @escape124_decode_frame(ptr noundef %0, ptr noundef %1, ptr nofree noundef writeonly captures(none) %2, ptr nofree noundef readonly captures(none) %3) #1 {
+ bb.a:
+-  %4 = alloca [2 x i32], align 4
+   %i.a = alloca %union.SuperBlock, align 16
+   %i.b = getelementptr inbounds nuw i8, ptr %3, i64 32
+   %i.c = load i32, ptr %i.b, align 8, !tbaa !36
+@@ -96,7 +95,6 @@
+
+ .preheader337:
+   %i.aj = getelementptr inbounds nuw i8, ptr %i.e, i64 16
+-  %5 = getelementptr inbounds nuw i8, ptr %4, i64 4
+   br label %bb.f
+
+ bb.d:
+@@ -226,63 +224,39 @@
+   %i.cg = zext nneg i32 %i.cf to i64
+   %i.ch = getelementptr inbounds nuw i8, ptr %i.j, i64 %i.cg
+   %i.ci = load i32, ptr %i.ch, align 1, !tbaa !39
+-  %6 = and i32 %i.ce, 7
+-  %7 = lshr i32 %i.ci, %6
+   %i.cj = add i32 %i.ce, 4
+   %i.ck = tail call i32 @llvm.umin.i32(i32 %i.n, i32 %i.cj)
+-  call void @llvm.lifetime.start.p0(ptr nonnull %4) #6
+   %i.cl = lshr i32 %i.ck, 3
+   %i.cm = zext nneg i32 %i.cl to i64
+   %i.cn = getelementptr inbounds nuw i8, ptr %i.j, i64 %i.cm
+   %i.co = load i32, ptr %i.cn, align 1, !tbaa !39
+-  %8 = and i32 %i.ck, 7
+-  %9 = lshr i32 %i.co, %8
+-  %10 = and i32 %9, 32767
+   %i.cp = add nuw i32 %i.ck, 15
+   %i.cq = tail call i32 @llvm.umin.i32(i32 %i.n, i32 %i.cp)
+-  store i32 %10, ptr %4, align 4, !tbaa !41
+   %i.cr = lshr i32 %i.cq, 3
+   %i.cs = zext nneg i32 %i.cr to i64
+   %i.ct = getelementptr inbounds nuw i8, ptr %i.j, i64 %i.cs
+   %i.cu = load i32, ptr %i.ct, align 1, !tbaa !39
+-  %11 = and i32 %i.cq, 7
+-  %12 = lshr i32 %i.cu, %11
+-  %13 = and i32 %12, 32767
+   %i.cv = add nuw i32 %i.cq, 15
+   %i.cw = tail call i32 @llvm.umin.i32(i32 %i.n, i32 %i.cv)
+-  store i32 %13, ptr %5, align 4, !tbaa !41
+   %i.cx = getelementptr inbounds nuw [8 x i8], ptr %i.cd, i64 %indvars.iv.i
+-  %i.cy = and i32 %7, 1
+-  %14 = zext nneg i32 %i.cy to i64
+-  %15 = getelementptr inbounds nuw [4 x i8], ptr %4, i64 %14
+-  %16 = load i32, ptr %15, align 4, !tbaa !41
+-  %17 = trunc i32 %16 to i16
+-  store i16 %17, ptr %i.cx, align 2, !tbaa !39
+-  %i.cz = lshr i32 %7, 1
+-  %i.da = and i32 %i.cz, 1
+-  %18 = zext nneg i32 %i.da to i64
+-  %19 = getelementptr inbounds nuw [4 x i8], ptr %4, i64 %18
+-  %20 = load i32, ptr %19, align 4, !tbaa !41
+-  %21 = trunc i32 %20 to i16
+-  %22 = getelementptr inbounds nuw i8, ptr %i.cx, i64 2
+-  store i16 %21, ptr %22, align 2, !tbaa !39
+-  %i.db = lshr i32 %7, 2
+-  %i.dc = and i32 %i.db, 1
+-  %23 = zext nneg i32 %i.dc to i64
+-  %24 = getelementptr inbounds nuw [4 x i8], ptr %4, i64 %23
+-  %25 = load i32, ptr %24, align 4, !tbaa !41
+-  %26 = trunc i32 %25 to i16
+-  %27 = getelementptr inbounds nuw i8, ptr %i.cx, i64 4
+-  store i16 %26, ptr %27, align 2, !tbaa !39
+-  %28 = lshr i32 %7, 3
+-  %29 = and i32 %28, 1
+-  %30 = zext nneg i32 %29 to i64
+-  %31 = getelementptr inbounds nuw [4 x i8], ptr %4, i64 %30
+-  %32 = load i32, ptr %31, align 4, !tbaa !41
+-  %33 = trunc i32 %32 to i16
+-  %34 = getelementptr inbounds nuw i8, ptr %i.cx, i64 6
+-  store i16 %33, ptr %34, align 2, !tbaa !39
+-  call void @llvm.lifetime.end.p0(ptr nonnull %4) #6
++  %i.cy = and i32 %i.ce, 7
++  %i.cz = lshr i32 %i.ci, %i.cy
++  %i.da = and i32 %i.ck, 7
++  %i.db = lshr i32 %i.co, %i.da
++  %i.dc = and i32 %i.cq, 7
++  %4 = lshr i32 %i.cu, %i.dc
++  %5 = insertelement &lt;4 x i32&gt; poison, i32 %i.cz, i64 0
++  %6 = shufflevector &lt;4 x i32&gt; %5, &lt;4 x i32&gt; poison, &lt;4 x i32&gt; zeroinitializer
++  %7 = and &lt;4 x i32&gt; %6, &lt;i32 1, i32 2, i32 4, i32 8&gt;
++  %8 = icmp eq &lt;4 x i32&gt; %7, zeroinitializer
++  %9 = insertelement &lt;4 x i32&gt; poison, i32 %i.db, i64 0
++  %10 = shufflevector &lt;4 x i32&gt; %9, &lt;4 x i32&gt; poison, &lt;4 x i32&gt; zeroinitializer
++  %11 = insertelement &lt;4 x i32&gt; poison, i32 %4, i64 0
++  %12 = shufflevector &lt;4 x i32&gt; %11, &lt;4 x i32&gt; poison, &lt;4 x i32&gt; zeroinitializer
++  %13 = select &lt;4 x i1&gt; %8, &lt;4 x i32&gt; %10, &lt;4 x i32&gt; %12
++  %14 = trunc &lt;4 x i32&gt; %13 to &lt;4 x i16&gt;
++  %15 = and &lt;4 x i16&gt; %14, splat (i16 32767)
++  store &lt;4 x i16&gt; %15, ptr %i.cx, align 2, !tbaa !39
+   %indvars.iv.next.i = add nuw nsw i64 %indvars.iv.i, 1
+   %exitcond.not.i = icmp eq i64 %indvars.iv.next.i, %wide.trip.count.i
+   br i1 %exitcond.not.i, label %._crit_edge.loopexit.i, label %bb.s, !llvm.loop !42</code></pre>
+</details>
+<p>The optimization is more general than just two element stack-allocated arrays: we do this any time we can prove that an <code>alloca</code> is used in a way that splits it into two smaller allocations. The smaller allocations don’t need to have the same size, and the two slots don’t need to make up the full allocation (i.e. there can be unused space in the original allocation).</p>
+<p>While this may look like a niche use case, this fold eliminates 2,446 allocas in the open source IR corpus with 68,707 TUs.</p>
+<p>Scalar replacement increases register pressure by design, so when we do it more it will increase register pressure. In an ideal world the register allocator would be able to deal with it (as it now has more values to choose from when spilling, e.g. it can keep the slots of the <code>color</code> above in registers and spill something else), but it’s very difficult to evaluate whether this can be a problem in places that matter, without actually running benchmarks. Unfortunately we don’t have a large set of benchmarks that we can use to evaluate this kind of thing, so even though internally I’m only seeing improvements from this patch, it’s impossible to speak for the other users.</p>
+<p>So I suspect this will be merged as disabled by default, with a pass parameter to enable it, and we’ll enable it internally.</p>
+<p>Currently there are a few miscompiles in unrealistic edge cases that I’m actively working on addressing in a general way, by generalizing an existing analysis. The generalized analysis will not only fix the issues with this fold but also generalize it, and I’ll also be using it in new analyses and folds. This work has been going on for a while with the same stack of PRs mentioned in the other optimization above (<code>ConstGlobalLoad</code>), which I’m working on generalizing in <a href="https://github.com/llvm/llvm-project/pull/254055">#254055</a> and <a href="https://github.com/llvm/llvm-project/pull/254936">#254936</a>. After these PRs there will be another one that makes the range analysis part reusable and separate from the element access part. This will allow doing the range analysis on <code>alloca</code>s and potentially also on <code>malloc</code>/<code>new</code>/etc. allocation function return values.</p>
+<p>In addition to addressing edge cases this will also make the fold more widely applicable.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/208547">#208547</a> is a simple new <code>instcombine</code> that applies to some Swift code and eliminates some redundant bounds checks.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/222890">#222890</a> updates the “value tracking” (tracks known bits of values) analysis to handle recurrences of <code>llvm.u{min,max}</code> intrinsics.</p>
+<p>By itself this only improves an analysis, but actual folds are done by the passes that use the analysis.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/222914">#222914</a> is a transformation update that uses the improved analysis above for <code>llvm.u{min,max}</code> intrinsics.</p>
+<p>When a value (which may be a recurrence) ends in a <code>trunc</code>, the <code>aggressive-instcombine</code> fold updated here rewrites the expression graph post-dominated by this <code>trunc</code> to use a narrower type. The idea is that the <code>trunc</code> throws away the high bits, so we don’t have to compute them if they don’t matter for the computation (and other users of the values in the graph).</p>
+<p>With the <code>llvm.u{min,max}</code> bit tracking improved in the previous PR, we improve this fold to narrow the values in <code>llvm.u{min,max}</code> recurrences.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/225339">#225339</a> is a cleanup, but it actually improves AArch64 code. Basically the <code>llvm.aarch64.neon.{s,u}{min,max}</code> intrinsics came before the generic LLVM IR intrinsics <code>llvm.{s,u}{min,max}</code>. After the generic ones were added, a bunch of passes started to handle them for various optimizations, but not the AArch64 specific ones. I don’t know if the semantics of these were always the same, but by the time I made this PR, they were. So just by removing the AArch64 specific ones and making clang emit the generic LLVM IR ones we remove redundant intrinsics, code that handles those, and also improve AArch64 output.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/227726">#227726</a> is a simple value tracking update to handle zero and sign extensions when analyzing ranges of values. I don’t remember what the context was for this one.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/234540">#234540</a> is a simple <code>JumpTableToSwitch</code> improvement that allows the fold when some of the values are UB to call.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/235452">#235452</a> allows <code>JumpTableToSwitch</code> to treat <code>call (select cond f1 f2)</code> as a jump table with two elements, indexed by <code>cond</code>.</p>
+<p>The goal with this was to allow preceding passes to convert these two-element jump tables to the <code>call</code> pattern shown above. Doing that removes a <code>load</code> so it makes sense to do it, but before this PR that’d sometimes block optimizations.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/238400">#238400</a> improves memory intrinsic handling in the dead store elimination pass.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/241238">#241238</a>, <a href="https://github.com/llvm/llvm-project/pull/242282">#242282</a>, <a href="https://github.com/llvm/llvm-project/pull/242608">#242608</a>, <a href="https://github.com/llvm/llvm-project/pull/242665">#242665</a>, <a href="https://github.com/llvm/llvm-project/pull/254034">#254034</a> fix and improve the <code>ConstGlobalLoad</code> analysis that I mentioned a few times above.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/242994">#242994</a> uses the improved and fixed <code>ConstGlobalLoad</code> analysis that I keep mentioning, in <code>JumpTableToSwitch</code>. This pass handles more cases as a result.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/244221">#244221</a> makes the switch-to-select fold in <code>SimplifyCFG</code> use <code>llvm.assume</code>s, so it fires in more cases.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/244537">#244537</a> passes target information and the assumption cache to a branch fold used by <code>LoopSimplify</code>, so that it can take target costs into account.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/249767">#249767</a> adds range metadata to the loads from the lookup tables that <code>SimplifyCFG</code> generates, which later passes can use.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/252011">#252011</a> optimizes a common pattern in Rust IRs where we switch on an <code>llvm.usub.sat(x, C)</code> value, where <code>C</code> is a constant. When the switch doesn’t have a case for 0 and adding <code>C</code> to the case values doesn’t overflow, we eliminate the <code>llvm.usub.sat</code> and switch on <code>x</code> directly by just renumbering the cases. (This optimization was found by another contributor in <a href="https://github.com/llvm/llvm-project/pull/247020">#247020</a>)</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/251844">#251844</a> widens <code>memcpy</code>s in loops based on loop-invariant but non-constant lengths. We already do the same for <code>memset</code>, this applies the same idea to <code>memcpy</code>.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/255215">#255215</a> makes the <code>instcombine</code> fold that uses the “reusable analysis” generate simpler comparisons.</p></li>
+</ul>
+<h2 id="bug-fixes">Bug fixes</h2>
+<ul>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/227650">#227650</a> The loop idiom recognizer used to convert <code>memset.inline</code> into <code>memset</code>, because of some code that wasn’t properly updated when the inline variant was added.</p>
+<p>This is a bug because the inline version is guaranteed to not generate a library call, e.g. it can be used in an environment without libc or any other provider of the library call. So this fixes it by just adding the right guards in the right code paths to not handle <code>memset.inline</code>s as <code>memset</code>s.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/228388">#228388</a> fixes an <code>opt-viewer</code> bug. This was before I started “one-shotting” the tools of my dreams instead of using the existing ones.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/229074">#229074</a> fixes a bug in the <code>wcslen</code> loop recognizer: when a <code>wcslen</code> loop doesn’t read from aligned memory we can’t generate a libc <code>wcslen</code> call, as the function will expect aligned memory. This adds the alignment check.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/232630">#232630</a> fixes a compiler crash in the alignment check above, when the loop reads from a null pointer.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/232663">#232663</a> fixes some random bugs in the assembly parser that I noticed while working on another change listed here.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/233037">#233037</a> fixes <code>memset</code> recognition when the sequence of instructions that make a <code>memset</code> have <code>poison</code> or <code>undef</code> values.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/234528">#234528</a> fixes a bug in the <code>JumpTableToSwitch</code> pass.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/239140">#239140</a> fixes a bug in the dead store elimination pass.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/240837">#240837</a> fixes a bug in <code>SimplifyCFG</code> and also improves generated code in some rare cases.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/244837">#244837</a>, <a href="https://github.com/llvm/llvm-project/pull/244846">#244846</a>, <a href="https://github.com/llvm/llvm-project/pull/244851">#244851</a> fix a bunch of issues with the <code>CalledValuePropagation</code> pass.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/245241">#245241</a> fixes a miscompile in <code>memcpy</code> optimizer.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/247147">#247147</a>, <a href="https://github.com/llvm/llvm-project/pull/247151">#247151</a>, <a href="https://github.com/llvm/llvm-project/pull/247180">#247180</a>, <a href="https://github.com/llvm/llvm-project/pull/250935">#250935</a>, <a href="https://github.com/llvm/llvm-project/pull/251329">#251329</a> fix how some of the passes are printed in <code>-print-pipeline-passes</code> and parsed in <code>-passes=...</code>. The goal with these PRs was to allow experimenting with different phase ordering. There are still a bunch of bugs here.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/247602">#247602</a> fixes a <code>SimplifyCFG</code> fold that changed the IR without reporting the change.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/248404">#248404</a> fixes a use-list ordering bug that caused compilation differences when IR is serialized and deserialized in the middle of a compilation.</p></li>
+</ul>
+<h2 id="non-functional-commits-refactoring-documentation-tests">Non-functional commits (refactoring, documentation, tests)</h2>
+<ul>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/199725">#199725</a> removes an outdated claim in the <code>memset.inline</code> documentation that the size argument should be a constant. This was generalized a while ago so the documentation was out of date.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/200809">#200809</a> removes an invalid FIXME in a test. No idea how I ended up here and made this change..</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/201345">#201345</a> is something that I always tried to fix in other projects that I worked on as well: instead of doing</p>
+<pre><code>if (&lt;condition&gt;) {
+  .. a lot of code here ..
+} else {
+  .. more code here ..
+}</code></pre>
+<p>The following is much more readable:</p>
+<pre><code>if (&lt;condition&gt;) {
+  .. a lot of code here ..
+  return;
+}
+.. more code here ..</code></pre>
+<p>You can also invert the conditional to indent the smaller amount of code instead of the larger:</p>
+<pre><code>if (! &lt;condition&gt;) {
+  .. more code here ..
+  return;
+}
+.. a lot of code here ..</code></pre>
+<p>LLVM coding conventions also suggest doing this, so that’s what I did in this PR in AArch64-specific code that I was reading.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/207182">#207182</a> is similar to the above, but the early return removes state updates instead of changing code indentation.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/204414">#204414</a> removes some unused state in the stack coloring pass.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/207159">#207159</a>, <a href="https://github.com/llvm/llvm-project/pull/207996">#207996</a>, <a href="https://github.com/llvm/llvm-project/pull/208066">#208066</a>, <a href="https://github.com/llvm/llvm-project/pull/210263">#210263</a>, <a href="https://github.com/llvm/llvm-project/pull/211188">#211188</a>, <a href="https://github.com/llvm/llvm-project/pull/211511">#211511</a>, <a href="https://github.com/llvm/llvm-project/pull/222930">#222930</a>, <a href="https://github.com/llvm/llvm-project/pull/226387">#226387</a>, <a href="https://github.com/llvm/llvm-project/pull/220978">#220978</a>, <a href="https://github.com/llvm/llvm-project/pull/232681">#232681</a>, <a href="https://github.com/llvm/llvm-project/pull/235449">#235449</a>, <a href="https://github.com/llvm/llvm-project/pull/236069">#236069</a>, <a href="https://github.com/llvm/llvm-project/pull/239143">#239143</a>, <a href="https://github.com/llvm/llvm-project/pull/240286">#240286</a>, <a href="https://github.com/llvm/llvm-project/pull/240365">#240365</a>, <a href="https://github.com/llvm/llvm-project/pull/244136">#244136</a>, <a href="https://github.com/llvm/llvm-project/pull/247250">#247250</a>, <a href="https://github.com/llvm/llvm-project/pull/253712">#253712</a>: just some simple refactoring and documentation and test updates.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/210669">#210669</a>, <a href="https://github.com/llvm/llvm-project/pull/246662">#246662</a> are some LLVM IR language reference (LangRef) updates.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/213622">#213622</a>, <a href="https://github.com/llvm/llvm-project/pull/222327">#222327</a> are code documentation updates.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/230920">#230920</a> adds a new static function <code>Align::fromLog2</code> to construct an <code>Align</code> from the log2 of the alignment, instead of the alignment itself. Many users already have the exponent and used to do <code>Align(1ULL &lt;&lt; n)</code>, so it simplifies a bunch of users.</p></li>
+</ul>
+<h2 id="misc-isel-stuff">Misc isel stuff</h2>
+<ul>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/201119">#201119</a> passes source and destination alignments separately to SDAG lowering functions for <code>mem{cpy,move}</code> intrinsics.</p>
+<p>This sounds like a trivial thing but memory operations like <code>mem{set,cpy,move}</code> are quite common and they do matter in many of the workloads that we’re tracking internally. When compiling those to inline code it’s important that we generate an optimized sequence of loads and stores, and for that we want as many details as possible in the call sites, like alignments of the source and destination and the ranges of the sizes.</p>
+<p>Previously the source and destination alignments were passed as one argument: when they differ we passed the smallest one. That’s not ideal when one is more aligned than the other, so this separates the two.</p>
+<p>Apparently I also fixed a bug on the way.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/206005">#206005</a> refactors SDAG API to be able to distinguish <code>memmove</code> from <code>memcpy</code> when lowering.</p>
+<p>Most of the users don’t care, but there was one backend that benefited from distinguishing these. This was to help another contributor who maintained that backend. I don’t use this change in my own work.</p></li>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/207356">#207356</a>, <a href="https://github.com/llvm/llvm-project/pull/206908">#206908</a>, <a href="https://github.com/llvm/llvm-project/pull/204785">#204785</a>, <a href="https://github.com/llvm/llvm-project/pull/206025">#206025</a>, <a href="https://github.com/llvm/llvm-project/pull/203198">#203198</a>, <a href="https://github.com/llvm/llvm-project/pull/208676">#208676</a>, <a href="https://github.com/llvm/llvm-project/pull/210665">#210665</a>: various GISel lowering and legalization support, improvements, and fixes.</p></li>
+</ul>
+<h2 id="other-fun-stuff">Other fun stuff</h2>
+<ul>
+<li><p><a href="https://github.com/llvm/llvm-project/pull/233797">#233797</a> removed an optimization!</p>
+<p>This fold promoted an allocation to a global to avoid allocating at runtime. It was added as a part of some benchmaxxing many years ago. It fired very rarely, and the code needed to be weird for it to fire without miscompiling.</p>
+<p>This has a funny story: when I first started working on LLVM I picked some simple bugs/missed optimizations to learn more. One of the issues I picked up was a miscompile due to this fold, in <a href="https://github.com/llvm/llvm-project/issues/215533">#215533</a>.</p>
+<p>I thought it’s simple enough and created <a href="https://github.com/llvm/llvm-project/pull/216480">#216480</a>. A more experienced contributor reviewed it and raised some questions. I worked on this on the weekends, a few hours each weekend, and the more I thought about this and learned about the LLVM IR the more I started to realize that it’s too buggy, it’s too difficult to fix, and that it already fires very rarely and the fixed version would fire even more rarely (practically never).</p>
+<p>So I analyzed a few known benchmark suites and finally removed it in this PR. From the first investigation to removal it took about 2 months.</p></li>
+</ul>
+<h2 id="a-drop-in-the-bucket">A drop in the bucket</h2>
+<p>I feel like I haven’t emphasized how large LLVM is.. My first PR was merged on 26th of May. Since then LLVM main branch got 35,235 commits from 2,619 contributors<a href="#fn3" class="footnote-ref" id="fnref3" role="doc-noteref"><sup>3</sup></a>. My 81 commits make up 0.23% of this. All things considered, these aren’t too important. I’m still happy with my progress so far though :-)</p>
+<h2 id="acknowledgements">Acknowledgements</h2>
+<p>I want to thank everyone who looked at my PRs and provided any kind of feedback. LLVM is massive, and reviewing PRs, especially in a time where there’s a constant torrent of slop, is a thankless job. To my knowledge, not a lot of people are paid to do code reviews (at least in an area that they’re not responsible for) but many people still do it, and they’ve enabled the work I presented here.</p>
+<section class="footnotes" role="doc-endnotes">
+<hr />
+<ol>
+<li id="fn1" role="doc-endnote"><p>The method here briefly is: process ~90k open source and internal TUs with a compiler built with this patch and identify TUs where the fold fires. Then it’s on a case-by-case basis depending on what else is going on in these TUs after the new fold. For this particular PR in most cases the fold obviously improves TUs. In a small number of cases the optimization is already done by a combination of existing folds, so the result is roughly the same but things happen in different stages, which can affect things. Those are reviewed and evaluated manually. In general, if a fold enables more follow-up folds we consider that a good thing, because we assume that the heuristics of those enabled folds are right and they only fire when it makes sense.<a href="#fnref1" class="footnote-back" role="doc-backlink">↩︎</a></p></li>
+<li id="fn2" role="doc-endnote"><p>Based on the existing logic in the scalar replacement pass.<a href="#fnref2" class="footnote-back" role="doc-backlink">↩︎</a></p></li>
+<li id="fn3" role="doc-endnote"><pre><code> $ git rev-list --count --since=&quot;2026-05-26 00:00&quot; HEAD
+ 35235
+
+ $ git log --since=&quot;2026-05-26 00:00&quot; --format='%aN' HEAD | sort -u | wc -l
+ 2,619</code></pre>
+<a href="#fnref3" class="footnote-back" role="doc-backlink">↩︎</a></li>
+</ol>
+</section>
+
+            </div>
+        </div>
+    </body>
+</html>
