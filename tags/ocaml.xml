@@ -8,8 +8,78 @@
         <name>Ömer Sinan Ağacan</name>
         <email>omeragacan@gmail.com</email>
     </author>
-    <updated>2026-03-10T00:00:00Z</updated>
+    <updated>2026-12-30T00:00:00Z</updated>
     <entry>
+    <title>Typing with_return</title>
+    <link href="http://osa1.net/posts/2026-12-30-typing-with-return.html" />
+    <id>http://osa1.net/posts/2026-12-30-typing-with-return.html</id>
+    <published>2026-12-30T00:00:00Z</published>
+    <updated>2026-12-30T00:00:00Z</updated>
+    <summary type="html"><![CDATA[<p>The paper <a href="https://iris-project.org/pdfs/2026-pldi-exceptional.pdf">“Backwards-Compatible Row-Based Exceptions in ML”</a> has an interesting example where they type a simpler version of <code>with_return</code> from OCaml’s <a href="https://github.com/janestreet/base"><code>base</code></a>, using a complex combination of subtyping, rows that support union, and rank-2 types.</p>
+<p>The original function looks like this: (simplified)</p>
+<pre><code>let with_return (type a) f : a =
+    let exception Return of a in
+    try f (fun x -&gt; raise (Return x)) with
+        | Return x -&gt; x</code></pre>
+<p>which has the type <code>(('a -&gt; 'b) -&gt; 'a) -&gt; 'a</code> in OCaml today.</p>
+<p>You use this to return from a caller in a callback. The paper shows this use:</p>
+<pre><code>let mapM f xs =
+    with_return (fun ret -&gt;
+        Some
+            (List.map
+                (fun x -&gt;
+                    match f x with
+                        | Some y -&gt; y
+                        | None -&gt; ret None)
+                xs))</code></pre>
+<p>Which you can use as <code>mapM parse ["1"; "x"; "3"]</code> with a <code>parse : string -&gt; int option</code> and it returns early with <code>None</code> on parse failure.</p>
+<p>The type system in the paper allows typing this function precisely, including exceptions:</p>
+<pre><code>val with_return : ∀ θ α . (∀ θ&#39; . (α →θ&#39; ⊥) →θ·θ&#39; α) →θ α</code></pre>
+<p>The subtyping rules then make this type a subtype of a version of the original type without exception tracking. The only changes we need to make to the original type are: (1) we make the return type of the “return” callback <code>⊥</code> (as it never returns, it always throws) and (2) make exception types <code>⊤</code> which represents “all exceptions” (i.e. the same thing as untracked exceptions). So the original type becomes:</p>
+<pre><code>val with_return_unchecked : ∀ α . ((α →⊤ ⊥) →⊤ α) →⊤ α</code></pre>
+<p>The rules then allow deriving the following subtyping:</p>
+<pre><code>∀ θ α . (∀ θ&#39; . (α →θ&#39; ⊥) →θ·θ&#39; α) →θ α  &lt;:  ∀ α . ((α →⊤ ⊥) →⊤ α) →⊤ α</code></pre>
+<p>Which makes the precisely typed <code>with_return</code> a subtype of <code>with_return</code> (which I renamed as <code>with_return_unchecked</code> above to distinguish).</p>
+<p>The derivation goes as follows:</p>
+<p>First we apply <code>Forall-Row-Elim-Sub</code>: <code>∀ θ . τ &lt;: τ[ρ/θ]</code>. This rule instantiates an exception row with a given type (<code>ρ</code>). We use <code>⊤</code> as the <code>ρ</code> which takes us to</p>
+<pre><code>∀ α . (∀ θ&#39; . (α →θ&#39; ⊥) →⊤·θ&#39; α) →⊤ α  &lt;:  ∀ α . ((α →⊤ ⊥) →⊤ α) →⊤ α</code></pre>
+<p>Then we use “a congruence rule for type polymorphism”, which the paper doesn’t show in the typing rules. I call it <code>Congruence-Sub</code> and define it as</p>
+<pre><code>      τ &lt;: σ
+──────────────────  Congruence-Sub
+∀ α . τ &lt;: ∀ α . σ</code></pre>
+<p>In other words, we subtype underneath a <code>∀</code>. The <code>∀</code> here is the outer-most one in where we left off, and <code>τ</code> and <code>σ</code> are the LHS and RHS of the subtyping relation, respectively. So we must now show</p>
+<pre><code>(∀ θ&#39; . (α →θ&#39; ⊥) →⊤·θ&#39; α) →⊤ α  &lt;:  ((α →⊤ ⊥) →⊤ α) →⊤ α</code></pre>
+<p>The next step is <code>Arrow-Sub</code>, which is the usual rule for function type subtyping:</p>
+<pre><code>τ&#39; &lt;: τ    ρ &lt;: ρ&#39;    σ &lt;: σ&#39;
+─────────────────────────────  Arrow-Sub
+    τ →ρ σ  &lt;:  τ&#39; →ρ&#39; σ&#39;</code></pre>
+<p>For this we must show</p>
+<ol type="1">
+<li><code>(α →⊤ ⊥) →⊤ α &lt;: ∀ θ' . (α →θ' ⊥) →⊤·θ' α</code> (the arguments, contravariant)</li>
+<li><code>⊤ &lt;: ⊤</code> (exceptions, covariant)</li>
+<li><code>α &lt;: α</code> (return types, covariant)</li>
+</ol>
+<p>(2) and (3) are trivial. For (1), we apply <code>Forall-Row-Intro-Sub</code>:</p>
+<pre><code>τ &lt;: σ   θ ∉ τ
+──────────────  Forall-Row-Intro-Sub
+ τ &lt;: ∀ θ . σ</code></pre>
+<p>In other words, this allows making a term pseudo-polymorphic by adding a <code>∀</code> to its type with a type variable that’s not used in the term’s type. This takes (1) to:</p>
+<pre><code>(α →⊤ ⊥) →⊤ α &lt;: (α →θ&#39; ⊥) →⊤·θ&#39; α</code></pre>
+<p>The outer-most types are arrows again, so we apply <code>Arrow-Sub</code> again and we must show:</p>
+<ol type="1">
+<li><code>α →θ' ⊥ &lt;: α →⊤ ⊥</code> (arguments, contravariant)</li>
+<li><code>⊤ &lt;: ⊤·θ'</code> (exceptions, covariant)</li>
+<li><code>α &lt;: α</code> (return types, covariant)</li>
+</ol>
+<p>(3) is trivial. For (2), the exact rule in the paper is <code>Row-Sub</code>, but intuitively, <code>⊤</code> is the set of all exceptions, so a union of <code>⊤</code> with anything is still <code>⊤</code>, and this step becomes <code>⊤ &lt;: ⊤</code> which is also trivial. For (1) we again have an arrow so we do <code>Arrow-Sub</code> again and show:</p>
+<ol type="1">
+<li><code>α &lt;: α</code> (arguments)</li>
+<li><code>θ' &lt;: ⊤</code> (exceptions)</li>
+<li><code>⊥ &lt;: ⊥</code> (return types)</li>
+</ol>
+<p>And all of these are trivial.</p>]]></summary>
+</entry>
+<entry>
     <title>Containing contagious types with OCaml modules</title>
     <link href="http://osa1.net/posts/2026-03-10-containing-contagious-types.html" />
     <id>http://osa1.net/posts/2026-03-10-containing-contagious-types.html</id>
